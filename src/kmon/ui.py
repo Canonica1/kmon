@@ -18,8 +18,10 @@ STATUS_STYLES: dict[str, tuple[str, str]] = {
     "COMPLETE": ("✓ COMPLETE", "bold green"),
     "ERROR": ("✗ ERROR", "bold red"),
     "CANCEL_REQUESTED": ("⊘ CANCELLING", "bold magenta"),
+    "CANCEL_ACKNOWLEDGED": ("⊘ CANCELLED", "bold magenta"),
     "CANCELLED": ("⊘ CANCELLED", "bold magenta"),
     "PENDING": ("◷ PENDING", "bold yellow"),
+    "NOT_PUSHED": ("○ NOT PUSHED", "dim"),
     "NO_RUN": ("○ NO RUN", "dim"),
     "UNKNOWN": ("⏳ WAIT", "yellow"),
 }
@@ -71,6 +73,17 @@ def format_size(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
+def _format_local_folder(folder: Path | None, base: Path) -> str:
+    if folder is None:
+        return "—"
+    try:
+        rel = folder.resolve().relative_to(base)
+        rel_str = str(rel)
+        return "." if rel_str in ("", ".") else rel_str
+    except ValueError:
+        return folder.name
+
+
 def render_dashboard(
     kernels: list[KernelInfo],
     local_ref: str | None = None,
@@ -79,14 +92,20 @@ def render_dashboard(
     live_mode: bool = True,
     status_note: str | None = None,
     selected_idx: int = 0,
+    project_mode: bool = False,
+    cwd: Path | None = None,
 ) -> RenderableType:
+    base = (cwd or Path.cwd()).resolve()
     header = Table.grid(expand=True)
     header.add_column(justify="left")
     header.add_column(justify="right")
 
     title_text = Text("kmon", style="bold cyan")
     title_text.append(" · Kaggle Kernel Monitor", style="bold white")
-    if local_ref:
+    if project_mode:
+        title_text.append("  |  project: ", style="dim")
+        title_text.append(base.name, style="bold green")
+    elif local_ref:
         title_text.append("  |  local: ", style="dim")
         title_text.append(local_ref, style="bold green")
 
@@ -97,6 +116,7 @@ def render_dashboard(
         right_text.append(f"  (next in {max(0, int(next_refresh_in))}s)", style="dim cyan")
     header.add_row(title_text, right_text)
 
+    has_folders = project_mode or any(k.local_folder is not None for k in kernels)
     has_details = any(k.failure_message for k in kernels)
     table = Table(
         box=box.ROUNDED,
@@ -106,21 +126,26 @@ def render_dashboard(
         show_lines=False,
     )
     table.add_column("#", style="dim", width=4, justify="right", no_wrap=True)
+    if has_folders:
+        table.add_column("Folder", min_width=14, ratio=2, no_wrap=True, overflow="ellipsis")
     table.add_column("Kernel", ratio=3, no_wrap=True, overflow="ellipsis")
-    table.add_column("Status", width=13, no_wrap=True)
+    table.add_column("Status", width=14, no_wrap=True)
     table.add_column("Last Run", width=18, no_wrap=True)
     if has_details:
         table.add_column("Details", ratio=2, overflow="fold")
 
     if not kernels:
-        row: list[RenderableType] = ["—", "[dim]No kernels found[/]", "—", "—"]
+        row: list[RenderableType] = ["—"]
+        if has_folders:
+            row.append("—")
+        row.extend(["[dim]No kernels found[/]", "—", "—"])
         if has_details:
             row.append("—")
         table.add_row(*row)
     else:
         for idx, k in enumerate(kernels, start=1):
             is_selected = live_mode and (idx - 1 == selected_idx)
-            is_local = local_ref is not None and k.ref == local_ref
+            is_local = k.local_folder is not None or (local_ref is not None and k.ref == local_ref)
 
             num_cell = Text(
                 f"▸ {idx}" if is_selected else f"  {idx}",
@@ -128,19 +153,29 @@ def render_dashboard(
             )
 
             ref_text = Text()
-            if is_local:
+            if is_local and not project_mode:
                 ref_text.append("★ ", style="bold green")
             ref_text.append(
                 k.ref,
                 style="bold cyan" if is_selected else ("bold white" if is_local else "white"),
             )
 
-            row_cells: list[RenderableType] = [
-                num_cell,
-                ref_text,
-                format_status(k.status),
-                format_relative_time(k.last_run_time),
-            ]
+            row_cells: list[RenderableType] = [num_cell]
+            if has_folders:
+                folder_label = _format_local_folder(k.local_folder, base)
+                row_cells.append(
+                    Text(
+                        folder_label,
+                        style="bold cyan" if is_selected else ("green" if k.local_folder else "dim"),
+                    )
+                )
+            row_cells.extend(
+                [
+                    ref_text,
+                    format_status(k.status),
+                    format_relative_time(k.last_run_time),
+                ]
+            )
             if has_details:
                 row_cells.append(Text(k.failure_message or "", style="red" if k.failure_message else "dim"))
             table.add_row(*row_cells)
@@ -156,7 +191,7 @@ def render_dashboard(
             ("l", "logs", "bold cyan"),
             ("p", "pull", "bold cyan"),
             ("R", "restart", "bold yellow"),
-            ("P", "push local", "bold yellow"),
+            ("P", "push", "bold yellow"),
         ):
             footer1.append(f"[{key}]", style=style)
             footer1.append(f" {label}  ", style="dim")

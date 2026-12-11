@@ -25,14 +25,18 @@ from .kaggle_client import (
     TERMINAL_STATUSES,
     KernelInfo,
     RateLimitError,
+    default_output_dir,
+    detect_local_kernels,
     detect_local_metadata,
     download_output,
     fetch_kernel_last_run_time,
     fetch_kernel_status,
     fetch_kernels_with_status,
+    fetch_local_kernels_with_status,
     fetch_log_text,
     fetch_quota,
     fetch_submissions,
+    find_local_kernel_by_ref,
     open_in_browser,
     push_kernel,
     resolve_competition,
@@ -233,7 +237,8 @@ def _run_watch_standalone(
                         open_in_browser(f"https://www.kaggle.com/code/{ref}")
                         status_note = "Opened in browser"
                     elif key == "p":
-                        status_note = "Downloading outputs to kaggle_out/..."
+                        dest_dir = default_output_dir(ref)
+                        status_note = f"Downloading outputs to {dest_dir}/..."
                         live.update(
                             render_watch_panel(
                                 ref=ref,
@@ -252,8 +257,8 @@ def _run_watch_standalone(
                             )
                         )
                         try:
-                            files = download_output(ref, Path("kaggle_out"), force=True)
-                            status_note = f"Downloaded {len(files)} file(s) to kaggle_out/"
+                            files = download_output(ref, dest_dir, force=True)
+                            status_note = f"Downloaded {len(files)} file(s) to {dest_dir}/"
                         except Exception as exc:
                             status_note = f"Pull failed: {exc}"
                     elif key == "R":
@@ -294,9 +299,16 @@ def _run_watch_standalone(
     return 0 if cur_status == "COMPLETE" else 1
 
 
-def _run_interactive_tui(limit: int, interval: int, search: str | None) -> None:
-    local_ref = resolve_kernel_ref(None)
+def _run_interactive_tui(
+    limit: int,
+    interval: int,
+    search: str | None,
+    show_all: bool = False,
+) -> None:
+    local_kernels = detect_local_kernels()
+    local_ref = local_kernels[0].ref if local_kernels else None
     local_comp = resolve_competition(None)
+    project_mode = (not show_all) and bool(local_kernels)
 
     # View state machine: "dash" | "watch" | "logs" | "quota" | "subs"
     view = "dash"
@@ -308,7 +320,8 @@ def _run_interactive_tui(limit: int, interval: int, search: str | None) -> None:
     selected_idx = 0
     dash_last_updated: datetime | None = None
     dash_next_poll = 0.0
-    dash_note: str | None = "Fetching Kaggle kernels..."
+    dash_force_refresh = False
+    dash_note: str | None = "Scanning local kernels..." if project_mode else "Fetching Kaggle kernels..."
     dash_backoff = 60
 
     # Watch view state
@@ -385,10 +398,28 @@ def _run_interactive_tui(limit: int, interval: int, search: str | None) -> None:
         subs_note = f"Fetching submissions for {local_comp}..." if local_comp else "No local competition detected in kernel-metadata.json"
         subs_needs_fetch = bool(local_comp)
 
-    def _selected_ref() -> str | None:
+    def _selected_kernel() -> KernelInfo | None:
         if kernels and 0 <= selected_idx < len(kernels):
-            return kernels[selected_idx].ref
+            return kernels[selected_idx]
+        return None
+
+    def _selected_ref() -> str | None:
+        sel = _selected_kernel()
+        if sel is not None:
+            return sel.ref
         return local_ref
+
+    def _render_dash(next_in: float) -> object:
+        return render_dashboard(
+            kernels=kernels,
+            local_ref=local_ref,
+            last_updated=dash_last_updated,
+            next_refresh_in=next_in,
+            live_mode=True,
+            status_note=dash_note,
+            selected_idx=selected_idx,
+            project_mode=project_mode,
+        )
 
     try:
         with raw_terminal_if_tty() as is_tty:
@@ -406,22 +437,28 @@ def _run_interactive_tui(limit: int, interval: int, search: str | None) -> None:
                     if view == "dash":
                         if now_mono >= dash_next_poll:
                             dash_note = "Refreshing..."
-                            live.update(
-                                render_dashboard(
-                                    kernels=kernels,
-                                    local_ref=local_ref,
-                                    last_updated=dash_last_updated,
-                                    next_refresh_in=0,
-                                    live_mode=True,
-                                    status_note=dash_note,
-                                    selected_idx=selected_idx,
-                                ),
-                                refresh=True,
-                            )
+                            live.update(_render_dash(0), refresh=True)
                             try:
-                                kernels, was_429 = fetch_kernels_with_status(
-                                    limit=limit, search=search, cached=kernel_cache
-                                )
+                                local_kernels = detect_local_kernels()
+                                local_ref = local_kernels[0].ref if local_kernels else None
+                                if not local_comp:
+                                    local_comp = resolve_competition(None)
+                                project_mode = (not show_all) and bool(local_kernels)
+                                if project_mode:
+                                    kernels, was_429 = fetch_local_kernels_with_status(
+                                        local_kernels=local_kernels,
+                                        search=search,
+                                        cached=kernel_cache,
+                                        force_all=dash_force_refresh,
+                                    )
+                                else:
+                                    kernels, was_429 = fetch_kernels_with_status(
+                                        limit=limit,
+                                        search=search,
+                                        cached=kernel_cache,
+                                        force_all=dash_force_refresh,
+                                    )
+                                dash_force_refresh = False
                                 for k in kernels:
                                     kernel_cache[k.ref] = k
                                 dash_last_updated = datetime.now().astimezone()
@@ -438,28 +475,19 @@ def _run_interactive_tui(limit: int, interval: int, search: str | None) -> None:
                                     dash_backoff = 60
                                     dash_next_poll = time.monotonic() + interval
                             except RateLimitError:
+                                dash_force_refresh = False
                                 dash_note = f"Kaggle rate limit (429) — backing off {dash_backoff}s"
                                 dash_next_poll = time.monotonic() + dash_backoff
                                 dash_backoff = min(300, dash_backoff * 2)
                             except Exception as exc:
+                                dash_force_refresh = False
                                 dash_note = f"API error: {exc}"
                                 dash_next_poll = time.monotonic() + interval
                             dirty = True
 
                         remaining = max(0.0, dash_next_poll - time.monotonic())
                         if dirty:
-                            live.update(
-                                render_dashboard(
-                                    kernels=kernels,
-                                    local_ref=local_ref,
-                                    last_updated=dash_last_updated,
-                                    next_refresh_in=remaining,
-                                    live_mode=True,
-                                    status_note=dash_note,
-                                    selected_idx=selected_idx,
-                                ),
-                                refresh=True,
-                            )
+                            live.update(_render_dash(remaining), refresh=True)
                             dirty = False
 
                         key = read_key_nonblocking(0.15) if is_tty else None
@@ -480,87 +508,89 @@ def _run_interactive_tui(limit: int, interval: int, search: str | None) -> None:
                                 selected_idx = (selected_idx + 1) % len(kernels)
                                 dash_note = None
                         elif key == "ENTER":
-                            target = _selected_ref()
-                            if target:
-                                _enter_watch(target)
+                            sel = _selected_kernel()
+                            if sel is not None and sel.status == "NOT_PUSHED":
+                                dash_note = f"{sel.ref} is not pushed yet — press [P] to push"
+                            else:
+                                target = _selected_ref()
+                                if target:
+                                    _enter_watch(target)
                         elif key.isdigit() and key != "0":
                             idx = int(key) - 1
                             if 0 <= idx < len(kernels):
                                 selected_idx = idx
-                                _enter_watch(kernels[idx].ref)
+                                if kernels[idx].status == "NOT_PUSHED":
+                                    dash_note = f"{kernels[idx].ref} is not pushed yet — press [P] to push"
+                                else:
+                                    _enter_watch(kernels[idx].ref)
                         elif key == "r":
+                            dash_force_refresh = True
                             dash_next_poll = 0.0
                         elif key == "u":
                             _enter_quota()
                         elif key == "s":
                             _enter_subs()
                         elif key == "l":
-                            target = _selected_ref()
-                            if target:
-                                _enter_logs(target, back_to="dash")
+                            sel = _selected_kernel()
+                            if sel is not None and sel.status == "NOT_PUSHED":
+                                dash_note = f"{sel.ref} is not pushed yet — press [P] to push"
+                            else:
+                                target = _selected_ref()
+                                if target:
+                                    _enter_logs(target, back_to="dash")
                         elif key == "p":
-                            target = _selected_ref()
-                            if target:
-                                dash_note = f"Downloading outputs for {target} → kaggle_out/..."
-                                live.update(
-                                    render_dashboard(
-                                        kernels=kernels,
-                                        local_ref=local_ref,
-                                        last_updated=dash_last_updated,
-                                        next_refresh_in=remaining,
-                                        live_mode=True,
-                                        status_note=dash_note,
-                                        selected_idx=selected_idx,
-                                    ),
-                                    refresh=True,
-                                )
-                                try:
-                                    files = download_output(target, Path("kaggle_out"), force=True)
-                                    dash_note = f"Downloaded {len(files)} file(s) from {target} to kaggle_out/"
-                                except Exception as exc:
-                                    dash_note = f"Pull failed: {exc}"
+                            sel = _selected_kernel()
+                            if sel is not None and sel.status == "NOT_PUSHED":
+                                dash_note = f"{sel.ref} is not pushed yet — press [P] to push"
+                            else:
+                                target = _selected_ref()
+                                if target:
+                                    dest_dir = default_output_dir(target)
+                                    dash_note = f"Downloading outputs for {target} → {dest_dir}/..."
+                                    live.update(_render_dash(remaining), refresh=True)
+                                    try:
+                                        files = download_output(target, dest_dir, force=True)
+                                        dash_note = f"Downloaded {len(files)} file(s) from {target} to {dest_dir}/"
+                                    except Exception as exc:
+                                        dash_note = f"Pull failed: {exc}"
                         elif key == "R":
                             target = _selected_ref()
                             if target:
                                 dash_note = f"Restarting {target}..."
-                                live.update(
-                                    render_dashboard(
-                                        kernels=kernels,
-                                        local_ref=local_ref,
-                                        last_updated=dash_last_updated,
-                                        next_refresh_in=remaining,
-                                        live_mode=True,
-                                        status_note=dash_note,
-                                        selected_idx=selected_idx,
-                                    ),
-                                    refresh=True,
-                                )
+                                live.update(_render_dash(remaining), refresh=True)
                                 try:
                                     ref, _, _ = restart_kernel(target, sync_parent_code=True)
+                                    kernel_cache.pop(ref, None)
                                     _enter_watch(ref, reset_started_now=True)
                                 except Exception as exc:
                                     dash_note = f"Restart error: {exc}"
                         elif key == "P":
-                            found = detect_local_metadata()
-                            if not found:
-                                dash_note = "No local kernel-metadata.json found to push"
+                            sel = _selected_kernel()
+                            folder: Path | None = None
+                            if sel is not None:
+                                if sel.local_folder is not None:
+                                    folder = sel.local_folder
+                                else:
+                                    matched = find_local_kernel_by_ref(sel.ref)
+                                    if matched is not None:
+                                        folder = matched.folder
                             else:
-                                _, folder = found
-                                dash_note = f"Pushing local kernel from {folder}..."
-                                live.update(
-                                    render_dashboard(
-                                        kernels=kernels,
-                                        local_ref=local_ref,
-                                        last_updated=dash_last_updated,
-                                        next_refresh_in=remaining,
-                                        live_mode=True,
-                                        status_note=dash_note,
-                                        selected_idx=selected_idx,
-                                    ),
-                                    refresh=True,
+                                found = detect_local_metadata()
+                                if found:
+                                    _, folder = found
+
+                            if folder is None:
+                                dash_note = (
+                                    f"No local folder found for {sel.ref}"
+                                    if sel is not None
+                                    else "No local kernel-metadata.json found to push"
                                 )
+                            else:
+                                dash_note = f"Pushing local kernel from {folder.name}..."
+                                live.update(_render_dash(remaining), refresh=True)
                                 try:
                                     ref, _ = push_kernel(folder, sync_parent_code=True)
+                                    kernel_cache.pop(ref, None)
                                     _enter_watch(ref, reset_started_now=True)
                                 except Exception as exc:
                                     dash_note = f"Push error: {exc}"
@@ -649,10 +679,11 @@ def _run_interactive_tui(limit: int, interval: int, search: str | None) -> None:
                         elif key == "l":
                             _enter_logs(w_ref, back_to="watch")
                         elif key == "p":
-                            w_note = "Downloading outputs to kaggle_out/..."
+                            dest_dir = default_output_dir(w_ref)
+                            w_note = f"Downloading outputs to {dest_dir}/..."
                             try:
-                                files = download_output(w_ref, Path("kaggle_out"), force=True)
-                                w_note = f"Downloaded {len(files)} file(s) to kaggle_out/"
+                                files = download_output(w_ref, dest_dir, force=True)
+                                w_note = f"Downloaded {len(files)} file(s) to {dest_dir}/"
                             except Exception as exc:
                                 w_note = f"Pull failed: {exc}"
                         elif key in ("o", "O"):
@@ -803,11 +834,29 @@ def _run_interactive_tui(limit: int, interval: int, search: str | None) -> None:
         return
 
 
-def _run_dashboard(limit: int, interval: int, once: bool, search: str | None) -> None:
+def _run_dashboard(
+    limit: int,
+    interval: int,
+    once: bool,
+    search: str | None,
+    show_all: bool = False,
+) -> None:
     if once:
-        local_ref = resolve_kernel_ref(None)
-        with console.status("[cyan]Fetching Kaggle kernels & statuses...[/]"):
-            kernels, was_429 = fetch_kernels_with_status(limit=limit, search=search)
+        local_kernels = detect_local_kernels()
+        local_ref = local_kernels[0].ref if local_kernels else None
+        project_mode = (not show_all) and bool(local_kernels)
+        msg = (
+            "[cyan]Fetching local project kernel statuses...[/]"
+            if project_mode
+            else "[cyan]Fetching Kaggle kernels & statuses...[/]"
+        )
+        with console.status(msg):
+            if project_mode:
+                kernels, was_429 = fetch_local_kernels_with_status(
+                    local_kernels=local_kernels, search=search
+                )
+            else:
+                kernels, was_429 = fetch_kernels_with_status(limit=limit, search=search)
         console.print(
             render_dashboard(
                 kernels=kernels,
@@ -815,10 +864,11 @@ def _run_dashboard(limit: int, interval: int, once: bool, search: str | None) ->
                 last_updated=datetime.now().astimezone(),
                 live_mode=False,
                 status_note="Some statuses skipped due to Kaggle rate limit (429)." if was_429 else None,
+                project_mode=project_mode,
             )
         )
         return
-    _run_interactive_tui(limit=limit, interval=interval, search=search)
+    _run_interactive_tui(limit=limit, interval=interval, search=search, show_all=show_all)
 
 
 @click.group(invoke_without_command=True)
@@ -827,11 +877,19 @@ def _run_dashboard(limit: int, interval: int, once: bool, search: str | None) ->
 @click.option("-i", "--interval", default=30, show_default=True, help="Refresh interval in seconds.")
 @click.option("--once", is_flag=True, help="Print status table once and exit.")
 @click.option("-s", "--search", default=None, help="Filter kernels by search string.")
+@click.option("-a", "--all", "show_all", is_flag=True, help="Show all Kaggle kernels instead of only local project kernels.")
 @click.pass_context
-def main(ctx: click.Context, limit: int, interval: int, once: bool, search: str | None) -> None:
+def main(
+    ctx: click.Context,
+    limit: int,
+    interval: int,
+    once: bool,
+    search: str | None,
+    show_all: bool,
+) -> None:
     """kmon — Interactive console monitor for Kaggle kernels & submissions."""
     if ctx.invoked_subcommand is None:
-        _run_dashboard(limit=limit, interval=interval, once=once, search=search)
+        _run_dashboard(limit=limit, interval=interval, once=once, search=search, show_all=show_all)
 
 
 @main.command("dash")
@@ -839,17 +897,25 @@ def main(ctx: click.Context, limit: int, interval: int, once: bool, search: str 
 @click.option("-i", "--interval", default=30, show_default=True, help="Refresh interval in seconds.")
 @click.option("--once", is_flag=True, help="Print status table once and exit.")
 @click.option("-s", "--search", default=None, help="Filter kernels by search string.")
-def dash_cmd(limit: int, interval: int, once: bool, search: str | None) -> None:
+@click.option("-a", "--all", "show_all", is_flag=True, help="Show all Kaggle kernels instead of only local project kernels.")
+def dash_cmd(
+    limit: int,
+    interval: int,
+    once: bool,
+    search: str | None,
+    show_all: bool,
+) -> None:
     """Live interactive dashboard of your Kaggle kernels & tools."""
-    _run_dashboard(limit=limit, interval=interval, once=once, search=search)
+    _run_dashboard(limit=limit, interval=interval, once=once, search=search, show_all=show_all)
 
 
 @main.command("ls")
 @click.option("-n", "--limit", default=15, show_default=True, help="Number of recent kernels to display.")
 @click.option("-s", "--search", default=None, help="Filter kernels by search string.")
-def ls_cmd(limit: int, search: str | None) -> None:
-    """List your recent Kaggle kernels and their live statuses once."""
-    _run_dashboard(limit=limit, interval=10, once=True, search=search)
+@click.option("-a", "--all", "show_all", is_flag=True, help="Show all Kaggle kernels instead of only local project kernels.")
+def ls_cmd(limit: int, search: str | None, show_all: bool) -> None:
+    """List your Kaggle kernels and their live statuses once."""
+    _run_dashboard(limit=limit, interval=10, once=True, search=search, show_all=show_all)
 
 
 @main.command("status")
@@ -886,21 +952,20 @@ def status_cmd(kernel_ref: str | None) -> None:
     "-o",
     "--out",
     "out_dir",
-    default="kaggle_out",
-    show_default=True,
-    help="Destination directory for --download.",
+    default=None,
+    help="Destination directory for --download (default: kaggle_out/<kernel-slug>).",
 )
 @click.option("--notify/--no-notify", default=True, show_default=True, help="Send macOS notification on finish.")
 def watch_cmd(
     kernel_ref: str | None,
     interval: int,
     download: bool,
-    out_dir: str,
+    out_dir: str | None,
     notify: bool,
 ) -> None:
     """Watch a single kernel run live until completion."""
     ref = _require_ref(kernel_ref)
-    dl_dir = Path(out_dir) if download else None
+    dl_dir = (Path(out_dir) if out_dir else default_output_dir(ref)) if download else None
     code = _run_watch_standalone(ref=ref, interval=interval, download_dir=dl_dir, notify=notify)
     raise SystemExit(code)
 
@@ -948,11 +1013,11 @@ def logs_cmd(kernel_ref: str | None, tail: int, raw: bool) -> None:
 
 @main.command("pull")
 @click.argument("kernel_ref", required=False)
-@click.option("-o", "--out", "out_dir", default="kaggle_out", show_default=True, help="Output directory.")
-def pull_cmd(kernel_ref: str | None, out_dir: str) -> None:
+@click.option("-o", "--out", "out_dir", default=None, help="Output directory (default: kaggle_out/<kernel-slug>).")
+def pull_cmd(kernel_ref: str | None, out_dir: str | None) -> None:
     """Download output files from a Kaggle kernel."""
     ref = _require_ref(kernel_ref)
-    dest = Path(out_dir)
+    dest = Path(out_dir) if out_dir else default_output_dir(ref)
     with console.status(f"[cyan]Downloading outputs for {ref} → {dest}...[/]"):
         files = download_output(ref, dest, force=True)
     console.print(f"[bold green]Downloaded[/] outputs for [bold]{ref}[/] to [cyan]{dest}[/]:")
@@ -963,14 +1028,14 @@ def pull_cmd(kernel_ref: str | None, out_dir: str) -> None:
 @click.argument("folder", required=False)
 @click.option("-w", "--watch", "do_watch", is_flag=True, help="Watch kernel run immediately after push.")
 @click.option("-d", "--download", is_flag=True, help="Auto-download output when watch finishes (implies -w).")
-@click.option("-o", "--out", "out_dir", default="kaggle_out", show_default=True, help="Output directory for -d.")
+@click.option("-o", "--out", "out_dir", default=None, help="Output directory for -d (default: kaggle_out/<kernel-slug>).")
 @click.option("-i", "--interval", default=5, show_default=True, help="Watch poll interval in seconds.")
 @click.option("--sync/--no-sync", default=True, show_default=True, help="Sync newer code_file from parent dir.")
 def push_cmd(
     folder: str | None,
     do_watch: bool,
     download: bool,
-    out_dir: str,
+    out_dir: str | None,
     interval: int,
     sync: bool,
 ) -> None:
@@ -980,7 +1045,7 @@ def push_cmd(
     else:
         found = detect_local_metadata()
         if not found:
-            console.print("[bold red]Error:[/] kernel-metadata.json not found in . or ./kaggle_run")
+            console.print("[bold red]Error:[/] kernel-metadata.json not found in current directory or subdirectories")
             raise SystemExit(1)
         _, target_dir = found
 
@@ -993,7 +1058,7 @@ def push_cmd(
 
     if do_watch or download:
         console.print()
-        dl_dir = Path(out_dir) if download else None
+        dl_dir = (Path(out_dir) if out_dir else default_output_dir(ref)) if download else None
         code = _run_watch_standalone(ref=ref, interval=interval, download_dir=dl_dir, notify=True)
         raise SystemExit(code)
 
@@ -1002,14 +1067,14 @@ def push_cmd(
 @click.argument("kernel_ref", required=False)
 @click.option("--watch/--no-watch", "do_watch", default=True, show_default=True, help="Watch run immediately after restart.")
 @click.option("-d", "--download", is_flag=True, help="Auto-download outputs when finished (implies --watch).")
-@click.option("-o", "--out", "out_dir", default="kaggle_out", show_default=True, help="Output directory for -d.")
+@click.option("-o", "--out", "out_dir", default=None, help="Output directory for -d (default: kaggle_out/<kernel-slug>).")
 @click.option("-i", "--interval", default=5, show_default=True, help="Watch poll interval in seconds.")
 @click.option("--sync/--no-sync", default=True, show_default=True, help="Sync newer local code_file before push.")
 def restart_cmd(
     kernel_ref: str | None,
     do_watch: bool,
     download: bool,
-    out_dir: str,
+    out_dir: str | None,
     interval: int,
     sync: bool,
 ) -> None:
@@ -1026,7 +1091,7 @@ def restart_cmd(
 
     if do_watch or download:
         console.print()
-        dl_dir = Path(out_dir) if download else None
+        dl_dir = (Path(out_dir) if out_dir else default_output_dir(ref)) if download else None
         code = _run_watch_standalone(ref=ref, interval=interval, download_dir=dl_dir, notify=True)
         raise SystemExit(code)
 

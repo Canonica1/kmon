@@ -17,8 +17,17 @@ from kaggle.api.kaggle_api_extended import KaggleApi
 
 _API_INSTANCE: KaggleApi | None = None
 
-TERMINAL_STATUSES = {"COMPLETE", "ERROR", "CANCELLED"}
+TERMINAL_STATUSES = {"COMPLETE", "ERROR", "CANCELLED", "CANCEL_ACKNOWLEDGED"}
 ACTIVE_STATUSES = {"QUEUED", "RUNNING", "CANCEL_REQUESTED"}
+SKIP_SCAN_DIRS = {"__pycache__", "node_modules", "kaggle_out", "venv"}
+
+
+@dataclass
+class LocalKernel:
+    ref: str
+    title: str
+    folder: Path
+    meta: dict[str, Any]
 
 
 @dataclass
@@ -29,6 +38,7 @@ class KernelInfo:
     status: str = "UNKNOWN"
     failure_message: str | None = None
     url: str = ""
+    local_folder: Path | None = None
 
     def __post_init__(self) -> None:
         if not self.url and self.ref:
@@ -98,21 +108,72 @@ def parse_utc_datetime(val: Any) -> datetime | None:
     return None
 
 
-def detect_local_metadata(cwd: Path | None = None) -> tuple[dict[str, Any], Path] | None:
-    base = cwd or Path.cwd()
-    candidates = [
-        base / "kernel-metadata.json",
-        base / "kaggle_run" / "kernel-metadata.json",
-        base / "kaggle" / "kernel-metadata.json",
-    ]
-    for path in candidates:
-        if path.is_file():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                return data, path.parent
-            except (json.JSONDecodeError, OSError):
+def detect_local_kernels(cwd: Path | None = None, max_depth: int = 2) -> list[LocalKernel]:
+    """Scan cwd and its subdirectories (up to max_depth) for kernel-metadata.json files."""
+    base = (cwd or Path.cwd()).resolve()
+    found: list[LocalKernel] = []
+    seen_folders: set[Path] = set()
+
+    def _scan(directory: Path, depth: int) -> None:
+        meta_path = directory / "kernel-metadata.json"
+        if meta_path.is_file():
+            resolved_dir = directory.resolve()
+            if resolved_dir not in seen_folders:
+                try:
+                    data = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, OSError):
+                    data = None
+                if isinstance(data, dict):
+                    kernel_id = str(data.get("id") or "").strip()
+                    if kernel_id:
+                        seen_folders.add(resolved_dir)
+                        title = str(data.get("title") or kernel_id).strip()
+                        found.append(
+                            LocalKernel(
+                                ref=kernel_id,
+                                title=title,
+                                folder=resolved_dir,
+                                meta=data,
+                            )
+                        )
+        if depth >= max_depth:
+            return
+        try:
+            subdirs = sorted(
+                (p for p in directory.iterdir() if p.is_dir() and not p.is_symlink()),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError:
+            return
+        for sub in subdirs:
+            if sub.name.startswith(".") or sub.name in SKIP_SCAN_DIRS:
                 continue
+            _scan(sub, depth + 1)
+
+    _scan(base, 0)
+    found.sort(key=lambda lk: (len(lk.folder.relative_to(base).parts), str(lk.folder.relative_to(base)).lower()))
+    return found
+
+
+def find_local_kernel_by_ref(ref: str, cwd: Path | None = None) -> LocalKernel | None:
+    target = ref.strip()
+    for lk in detect_local_kernels(cwd):
+        if lk.ref == target:
+            return lk
     return None
+
+
+def detect_local_metadata(cwd: Path | None = None) -> tuple[dict[str, Any], Path] | None:
+    kernels = detect_local_kernels(cwd)
+    if kernels:
+        return kernels[0].meta, kernels[0].folder
+    return None
+
+
+def default_output_dir(ref: str, base: Path = Path("kaggle_out")) -> Path:
+    slug = ref.strip().rstrip("/").split("/")[-1]
+    safe_slug = "".join(c if c.isalnum() or c in ("-", "_", ".") else "_" for c in slug).strip(".")
+    return base / (safe_slug or "output")
 
 
 def resolve_kernel_ref(ref: str | None = None, cwd: Path | None = None) -> str | None:
@@ -130,11 +191,9 @@ def resolve_kernel_ref(ref: str | None = None, cwd: Path | None = None) -> str |
 def resolve_competition(comp: str | None = None, cwd: Path | None = None) -> str | None:
     if comp:
         return comp.strip()
-    found = detect_local_metadata(cwd)
-    if found:
-        meta, _ = found
-        sources = meta.get("competition_sources") or []
-        if sources and isinstance(sources[0], str):
+    for lk in detect_local_kernels(cwd):
+        sources = lk.meta.get("competition_sources") or []
+        if sources and isinstance(sources[0], str) and sources[0].strip():
             return sources[0].strip()
     return None
 
@@ -187,6 +246,131 @@ def fetch_kernel_last_run_time(ref: str) -> datetime | None:
     return None
 
 
+def fetch_local_kernels_with_status(
+    local_kernels: list[LocalKernel],
+    search: str | None = None,
+    cached: dict[str, KernelInfo] | None = None,
+    force_all: bool = False,
+    cwd: Path | None = None,
+) -> tuple[list[KernelInfo], bool]:
+    """Fetch live statuses only for the given local project kernels.
+
+    Kernels that have never been pushed to Kaggle get status 'NOT_PUSHED'.
+    Returns (kernels, rate_limited).
+    """
+    base = (cwd or Path.cwd()).resolve()
+    filtered = local_kernels
+    if search:
+        needle = search.strip().lower()
+        filtered = []
+        for lk in local_kernels:
+            try:
+                rel = str(lk.folder.relative_to(base))
+            except ValueError:
+                rel = str(lk.folder)
+            if needle in lk.ref.lower() or needle in lk.title.lower() or needle in rel.lower():
+                filtered.append(lk)
+
+    if not filtered:
+        return [], False
+
+    api = get_api()
+    try:
+        raw_kernels = api.kernels_list(mine=True, page_size=100) or []
+    except Exception as exc:
+        if _is_rate_limited(exc):
+            raise RateLimitError(str(exc)) from exc
+        raise
+
+    remote_by_ref: dict[str, Any] = {}
+    for k in raw_kernels:
+        r = str(getattr(k, "ref", "") or "").strip()
+        if r:
+            remote_by_ref[r] = k
+
+    cache = cached or {}
+    kernels: list[KernelInfo] = []
+    to_poll: list[KernelInfo] = []
+
+    for lk in filtered:
+        remote = remote_by_ref.get(lk.ref)
+        last_run = parse_utc_datetime(getattr(remote, "last_run_time", None)) if remote is not None else None
+        title = str(getattr(remote, "title", "") or lk.title or lk.ref) if remote is not None else lk.title
+        prev = cache.get(lk.ref)
+
+        if (
+            not force_all
+            and prev is not None
+            and prev.status in TERMINAL_STATUSES
+            and prev.last_run_time == last_run
+            and last_run is not None
+        ):
+            kernels.append(
+                KernelInfo(
+                    ref=lk.ref,
+                    title=title,
+                    last_run_time=last_run,
+                    status=prev.status,
+                    failure_message=prev.failure_message,
+                    local_folder=lk.folder,
+                )
+            )
+        elif (
+            not force_all
+            and remote is None
+            and prev is not None
+            and prev.status == "NOT_PUSHED"
+        ):
+            kernels.append(
+                KernelInfo(
+                    ref=lk.ref,
+                    title=title,
+                    last_run_time=None,
+                    status="NOT_PUSHED",
+                    failure_message=None,
+                    local_folder=lk.folder,
+                )
+            )
+        else:
+            info = KernelInfo(
+                ref=lk.ref,
+                title=title,
+                last_run_time=last_run,
+                status=prev.status if prev else ("NOT_PUSHED" if remote is None else "UNKNOWN"),
+                failure_message=prev.failure_message if prev else None,
+                local_folder=lk.folder,
+            )
+            kernels.append(info)
+            to_poll.append(info)
+
+    if not to_poll:
+        return kernels, False
+
+    rate_limited = False
+    for kinfo in to_poll:
+        try:
+            st = fetch_kernel_status(kinfo.ref)
+            kinfo.status = st.status
+            kinfo.failure_message = st.failure_message
+        except RateLimitError:
+            rate_limited = True
+            break
+        except Exception as exc:
+            err_str = str(exc)
+            low = err_str.lower()
+            if "404" in err_str or "403" in err_str or "not found" in low:
+                if kinfo.ref not in remote_by_ref:
+                    kinfo.status = "NOT_PUSHED"
+                else:
+                    kinfo.status = "NO_RUN"
+                kinfo.failure_message = None
+            else:
+                kinfo.status = "ERROR"
+                kinfo.failure_message = err_str.splitlines()[0][:120]
+
+    return kernels, rate_limited
+
+
 def fetch_kernels_with_status(
     limit: int = 10,
     search: str | None = None,
@@ -210,7 +394,7 @@ def fetch_kernels_with_status(
 
     cache = cached or {}
     now_utc = datetime.now(timezone.utc)
-    local_ref = resolve_kernel_ref(None)
+    local_by_ref = {lk.ref: lk.folder for lk in detect_local_kernels()}
     kernels: list[KernelInfo] = []
     to_poll: list[KernelInfo] = []
 
@@ -219,9 +403,10 @@ def fetch_kernels_with_status(
         title = str(getattr(k, "title", "") or ref)
         last_run = parse_utc_datetime(getattr(k, "last_run_time", None))
         prev = cache.get(ref)
+        local_folder = local_by_ref.get(ref)
 
         is_recent = last_run is not None and (now_utc - last_run).total_seconds() < 48 * 3600
-        should_poll = force_all or (ref == local_ref) or idx == 0 or is_recent
+        should_poll = force_all or (local_folder is not None) or idx == 0 or is_recent
 
         # Reuse cached terminal status if last_run_time did not change
         if (
@@ -236,6 +421,7 @@ def fetch_kernels_with_status(
                 last_run_time=last_run,
                 status=prev.status,
                 failure_message=prev.failure_message,
+                local_folder=local_folder,
             )
             kernels.append(info)
         elif not should_poll:
@@ -245,6 +431,7 @@ def fetch_kernels_with_status(
                 last_run_time=last_run,
                 status=prev.status if prev else "COMPLETE",
                 failure_message=prev.failure_message if prev else None,
+                local_folder=local_folder,
             )
             kernels.append(info)
         else:
@@ -254,6 +441,7 @@ def fetch_kernels_with_status(
                 last_run_time=last_run,
                 status=prev.status if prev else "UNKNOWN",
                 failure_message=prev.failure_message if prev else None,
+                local_folder=local_folder,
             )
             kernels.append(info)
             to_poll.append(info)
@@ -336,11 +524,15 @@ def restart_kernel(
     sync_parent_code: bool = True,
 ) -> tuple[str, str | None, str]:
     """Restart a kernel by re-pushing local files (if matching local metadata) or pull+push remote."""
-    found = detect_local_metadata()
-    if found:
-        meta, folder = found
-        local_id = str(meta.get("id") or "").strip()
-        if ref is None or (local_id and ref.strip() == local_id):
+    if ref is not None:
+        lk = find_local_kernel_by_ref(ref)
+        if lk is not None:
+            pushed_ref, url = push_kernel(lk.folder, sync_parent_code=sync_parent_code)
+            return pushed_ref, url, "local"
+    else:
+        found = detect_local_metadata()
+        if found:
+            _, folder = found
             pushed_ref, url = push_kernel(folder, sync_parent_code=sync_parent_code)
             return pushed_ref, url, "local"
 
