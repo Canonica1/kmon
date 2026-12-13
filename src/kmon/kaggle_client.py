@@ -499,6 +499,15 @@ def fetch_log_text(ref: str) -> tuple[str | None, str]:
         return log_file.name, log_file.read_text(encoding="utf-8", errors="replace")
 
 
+def _check_push_response(resp: Any) -> str | None:
+    if resp is None:
+        raise RuntimeError("Kaggle returned empty response on push (check metadata and credentials).")
+    err = getattr(resp, "error", None)
+    if err:
+        raise RuntimeError(str(err).strip())
+    return getattr(resp, "url", None)
+
+
 def push_kernel(folder: Path, sync_parent_code: bool = True) -> tuple[str, str | None]:
     meta_file = folder / "kernel-metadata.json"
     if not meta_file.is_file():
@@ -515,7 +524,7 @@ def push_kernel(folder: Path, sync_parent_code: bool = True) -> tuple[str, str |
 
     api = get_api()
     resp = api.kernels_push(str(folder))
-    url = getattr(resp, "url", None)
+    url = _check_push_response(resp)
     return ref, url
 
 
@@ -545,7 +554,7 @@ def restart_kernel(
     with tempfile.TemporaryDirectory(prefix="kmon_restart_") as tmp:
         api.kernels_pull(ref.strip(), path=tmp, metadata=True, quiet=True)
         resp = api.kernels_push(tmp)
-        url = getattr(resp, "url", None)
+        url = _check_push_response(resp)
     return ref.strip(), url, "remote"
 
 

@@ -182,7 +182,9 @@ def render_dashboard(
 
     items: list[RenderableType] = [header, table]
     if status_note:
-        items.append(Text(status_note, style="yellow"))
+        low_note = status_note.lower()
+        note_style = "bold red" if ("error" in low_note or "failed" in low_note) else "yellow"
+        items.append(Text(status_note, style=note_style))
     if live_mode:
         footer1 = Text()
         for key, label, style in (

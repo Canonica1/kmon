@@ -1050,7 +1050,11 @@ def push_cmd(
         _, target_dir = found
 
     with console.status(f"[cyan]Pushing kernel from {target_dir}...[/]"):
-        ref, url = push_kernel(target_dir, sync_parent_code=sync)
+        try:
+            ref, url = push_kernel(target_dir, sync_parent_code=sync)
+        except Exception as exc:
+            console.print(f"[bold red]Kernel push error:[/] {exc}")
+            raise SystemExit(1)
 
     console.print(f"[bold green]Pushed[/] [bold]{ref}[/]")
     if url:
@@ -1083,7 +1087,11 @@ def restart_cmd(
     if not target:
         _require_ref(None)
     with console.status(f"[cyan]Restarting {target}...[/]"):
-        ref, url, mode = restart_kernel(target, sync_parent_code=sync)
+        try:
+            ref, url, mode = restart_kernel(target, sync_parent_code=sync)
+        except Exception as exc:
+            console.print(f"[bold red]Kernel restart error:[/] {exc}")
+            raise SystemExit(1)
 
     console.print(f"[bold green]Restarted[/] [bold]{ref}[/] [dim]({mode})[/]")
     if url:
